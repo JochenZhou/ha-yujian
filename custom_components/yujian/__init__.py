@@ -28,7 +28,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.service import async_extract_entity_ids
 
-from .client import YujianClient, YujianError
+from .client import YujianClient, YujianConnectionError, YujianError
 from .const import (
     BANNER_POSITIONS,
     CONF_CALLBACK_TOKEN,
@@ -222,6 +222,14 @@ async def _async_push_playlists(
     async with sync_lock:
         if not entry.options.get(CONF_SYNC_PLAYLISTS, True):
             return
+        # The TV is unreachable when its health check is failing. Browsing the
+        # whole MA catalogue and downloading covers just to hit a dead device
+        # is wasteful and floods the log with connection warnings every tick.
+        # The 60 s coordinator poll will bring this back automatically.
+        coordinator = runtime.get("coordinator")
+        if coordinator is not None and not coordinator.last_update_success:
+            _LOGGER.debug("电视不可达，跳过本次歌单同步（恢复在线后自动继续）")
+            return
         preferred = runtime.get("target_entity_id")
         browse_entity = find_browse_player(hass, preferred)
         if not browse_entity:
@@ -267,6 +275,11 @@ async def _async_push_playlists(
         payload = fit_payload(items, callback, play_target)
         try:
             await runtime["client"].async_send_library(payload)
+        except YujianConnectionError as err:
+            # TV went to sleep between the health poll and this push. Expected
+            # in standby; treat as debug instead of a repeated warning.
+            _LOGGER.debug("电视在歌单推送期间断开，跳过: %s", err)
+            return
         except YujianError as err:
             _LOGGER.warning("推送歌单到电视失败: %s", err)
             return
@@ -328,6 +341,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _async_register_service(hass)
 
     _async_register_play_view(hass)
+    # A failed first refresh must still schedule future polling when TV is off.
+    # Refresh before the first playlist push so that push sees the real device
+    # state and skips a TV that is still asleep.
+    await coordinator.async_refresh()
+
     if entry.options.get(CONF_SYNC_PLAYLISTS, True):
         callback = _play_callback(hass, callback_token)
         _async_schedule_playlist_sync(hass, entry, callback)
@@ -340,8 +358,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         coordinator.on_device_restart = _on_tv_restart
 
-    # A failed first refresh must still schedule future polling when TV is off.
-    await coordinator.async_refresh()
     entry.async_on_unload(entry.add_update_listener(_async_entry_updated))
     return True
 
